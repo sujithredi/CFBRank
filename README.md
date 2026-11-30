@@ -1,155 +1,245 @@
 # CFB Rank
 
-CFB Rank is a college football ranking and odds dashboard built with a FastAPI backend and a React + Vite frontend. It provides team data, rankings, and weekly odds in a single app for exploring season trends and power ratings.
+CFB Rank is a full-stack college football power-ratings, weekly game-odds, and season-projection web application built with **FastAPI**, **SQLAlchemy**, **SQLite**, and **React 19 + Vite**. A Python regression and Monte Carlo simulation pipeline rates every FBS/FCS team from CollegeFootballData (CFBD) results, compares model win probabilities and projected scores against market betting lines, simulates head-to-head matchups, and projects 12-team College Football Playoff (CFP) probabilities.
 
-## Overview
-
-- Backend: Python, FastAPI, SQLAlchemy, SQLite
-- Frontend: React, Vite, JavaScript
-- Data pipeline: scripts for ingesting conference/team data and computing ratings
-- Primary data model: teams, conferences, rankings, and odds
-
-## Project structure
-
-```text
-CFBRank/
-├── backend/
-│   ├── app/
-│   │   ├── main.py
-│   │   ├── models.py
-│   │   ├── rankings.py
-│   │   ├── routers/
-│   │   ├── database.py
-│   │   └── schemas.py
-│   ├── scripts/
-│   ├── data/
-│   ├── requirements.txt
-│   └── pytest.ini
-├── frontend/
-│   ├── src/
-│   ├── package.json
-│   ├── vite.config.js
-│   └── index.html
-├── docs/
-└── README.md
-```
+> **Informational use only:** Market spreads and moneylines are displayed for analytical context. CFB Rank is not a sportsbook and does not facilitate wagering. Game, team, conference, and betting-line data are sourced from [CollegeFootballData](https://collegefootballdata.com/).
 
 ## Features
 
-- Season and weekly ranking snapshots
-- Team detail and conference information
-- Weekly odds and matchup data
-- Responsive frontend for browsing rankings and team pages
-- SQLite-backed local development database with easy local setup
+- **Power Rankings & Conference Filtering (`/#/`):** Sortable table of team **Overall**, **Offense**, and **Defense** ratings (points per game relative to an average team), conference filter, and full-season CFP advancement probabilities (**Playoff %**, **CFP Bye %**, **Quarters %**, **Semis %**, **Final %**, **Champ %**).
+- **Team Detail & Performance Trends (`/#/team/:teamId`):** Team metadata, conference affiliation, weekly rating trajectory, and season schedule results.
+- **Weekly Odds vs. Market Lines (`/#/odds`):** Side-by-side comparison of 1,000-game Monte Carlo projections (win probability, projected home/away points, margin, and total) against market spreads and moneylines, highlighting model-vs-market disagreements.
+- **Interactive Matchup Simulator (`/#/matchup`):** On-demand head-to-head simulation between any two rated teams for 1 to 1,000 games at neutral or home sites (`neutral`, `team_a_home`, `team_b_home`).
+- **Interactive Methodology Reference (`/#/methodology`):** KaTeX-rendered mathematical documentation and figures explaining the regression model, score simulator, weekly odds engine, and CFP bracket classifier.
+- **Automated Data Refresh & CI:** Scheduled GitHub Actions workflow ingests new games and lines twice weekly and opens a reviewable pull request; CI enforces backend tests with coverage, frontend linting (`oxlint`), and production builds on every PR.
 
-## Local development
+## Tech Stack
 
-### 1) Set up the backend
+| Layer | Technologies |
+| --- | --- |
+| **Backend** | Python 3.12, FastAPI 0.141, SQLAlchemy 2.0, Pydantic 2.13, Uvicorn, SQLite (`backend/cfbrank.db`) |
+| **Modeling & Data** | pandas 3.0, NumPy 2.4, scikit-learn 1.9 (`MLPClassifier`), Requests (CFBD ingestion) |
+| **Frontend** | React 19, Vite 8, React Router 7 (`HashRouter`), KaTeX 0.19, plain CSS |
+| **Testing & Linting** | pytest 9, pytest-cov, httpx, oxlint, Playwright (cross-viewport E2E) |
+| **Infrastructure** | Docker Compose (hot-reload dev), Render Blueprint (`render.yaml`), GitHub Actions |
 
-From the repository root:
+## Repository Structure
+
+```text
+CFBRank/
+├── .github/
+│   └── workflows/
+│       ├── ci.yml                     # PR & main checks: pytest + coverage, oxlint, vite build
+│       └── refresh-rankings.yml       # Scheduled Sat/Sun CFBD ingest + rankings refresh PR
+├── backend/
+│   ├── app/
+│   │   ├── main.py                    # FastAPI app, lifespan init_db(), CORS, / and /health
+│   │   ├── database.py                # SQLAlchemy engine/session, init_db(), _add_missing_columns()
+│   │   ├── models.py                  # ORM tables (conferences, teams, games, lines, power_ratings, season_projections)
+│   │   ├── schemas.py                 # Pydantic response/request contracts
+│   │   ├── ranking.py                 # Offense/defense regression model & home-field advantage
+│   │   ├── rankings.py                # GET /api/rankings router
+│   │   ├── weekly_ratings.py          # Weekly rating snapshot utilities
+│   │   ├── simulation.py              # Shared score simulator used by odds, matchup, and season sims
+│   │   ├── season_simulation.py       # Full-season Monte Carlo simulation engine
+│   │   ├── conference_championships.py# Conference title game determination & tiebreakers
+│   │   ├── playoff.py                 # 2026-27 12-team CFP selection logic & MLPClassifier
+│   │   ├── playoff_bracket.py         # Bracket seeding (TWELVE_TEAM_BRACKET) & simulation
+│   │   ├── ratelimit.py               # Bounded in-memory per-client rate limiter
+│   │   └── routers/
+│   │       ├── teams.py               # GET /api/teams/{team_id}
+│   │       ├── odds.py                # GET /api/odds/weekly
+│   │       └── matchup.py             # POST /api/matchup/simulate
+│   ├── scripts/                       # CLI pipeline modules (seed, ingest, compute, simulate)
+│   ├── data/                          # Seed CSVs (conferences, teams, game_scores, playoff_data)
+│   ├── tests/                         # 12 pytest modules (offline, no CFBD key required)
+│   ├── cfbrank.db                     # Committed SQLite database served in production
+│   ├── Dockerfile
+│   ├── pytest.ini
+│   ├── requirements.txt               # Pinned runtime dependencies
+│   └── requirements-dev.txt           # Runtime + pytest, pytest-cov, httpx
+├── frontend/
+│   ├── src/
+│   │   ├── api.js                     # Centralized backend HTTP client
+│   │   ├── useFetch.js                # Shared data-fetching hook
+│   │   ├── pages/                     # Route-level pages (Rankings, TeamDetails, WeeklyOdds, Matchup, Methodology)
+│   │   └── components/                # UI components & KaTeX methodology/ sections
+│   ├── e2e/viewports.spec.js          # Playwright cross-viewport overflow & snapshot tests
+│   ├── Dockerfile
+│   ├── package.json
+│   └── vite.config.js
+├── docs/
+│   ├── Backlog.md                     # User stories (US-01 to US-06) and priorities
+│   ├── SETUP.md                       # Quick local run commands
+│   ├── ai-assisted-refactor.md        # Disclosed AI-assisted refactor record (odds.py)
+│   ├── cross-viewport-testing.md      # Responsive QA plan and viewport matrix
+│   └── secuirty/OWASP-Top-10-Review.md# OWASP Top 10 security review
+├── AGENTS.md                          # Architecture, rules, and conventions for contributors/agents
+├── docker-compose.yml                 # Local full-stack Docker dev environment
+└── render.yaml                        # Render Blueprint (API web service + static frontend)
+```
+
+## Quick Start
+
+### Option A: Docker Compose (Recommended for Full-Stack Dev)
+
+Runs both the FastAPI backend (port `8000`) and Vite frontend (port `5173`) with hot reload mounted against your local workspace and `backend/cfbrank.db`. A `backend/.env` file is optional for running the app; it is only needed when executing CFBD ingestion scripts.
+
+```bash
+docker compose up --build
+```
+
+- Frontend: `http://localhost:5173`
+- API root: `http://localhost:8000`
+- Interactive OpenAPI docs: `http://localhost:8000/docs`
+- Health check: `http://localhost:8000/health`
+
+Stop the stack with `docker compose down`.
+
+### Option B: Native Local Setup
+
+#### 1. Backend (Python 3.12+)
 
 ```bash
 cd backend
 python -m venv .venv
-# Windows PowerShell
-.venv\Scripts\Activate.ps1
-# macOS/Linux
+# macOS / Linux:
 source .venv/bin/activate
-pip install -r requirements.txt
-```
+# Windows PowerShell:
+.venv\Scripts\Activate.ps1
 
-If you are using external game or odds data, create a local `.env` file in the `backend` folder and set any required environment variables, such as `CFBD_API_KEY`.
-
-Start the API:
-
-```bash
-cd backend
+pip install -r requirements-dev.txt
 uvicorn app.main:app --reload
 ```
 
-The API will be available at:
-
-- http://localhost:8000
-- Health check: http://localhost:8000/health
-
-### 2) Set up the frontend
-
-From the repository root:
+#### 2. Frontend (Node 22+)
 
 ```bash
 cd frontend
-npm install
+npm ci
 npm run dev
 ```
 
-The app will be served by Vite, typically at:
+Visit `http://localhost:5173`. All frontend routes use hash-based routing (`HashRouter`), so deep links take the form `/#/team/12`, `/#/odds`, `/#/matchup`, and `/#/methodology`.
 
-- http://localhost:5173
+## Configuration
 
-## API highlights
+Create `backend/.env` locally for ingestion scripts (git-ignored; never commit secrets).
 
-The backend exposes ranking and team data via FastAPI routers, including:
+| Variable | Scope | Default | Description |
+| --- | --- | --- | --- |
+| `CFBD_API_KEY` | Backend (scripts only) | *(unset)* | CollegeFootballData API key used exclusively by `scripts.ingest_games` and `scripts.ingest_lines`. The FastAPI server never calls CFBD. |
+| `DATABASE_URL` | Backend | `sqlite:///./cfbrank.db` | SQLAlchemy database connection string. |
+| `CORS_ORIGINS` | Backend | `http://localhost:5173`, `http://127.0.0.1:5173` | Comma-separated additional allowed origins for deployed frontends (e.g., `https://cfbrank-web.onrender.com`). |
+| `ODDS_RATE_LIMIT_PER_MINUTE` | Backend | `60` | Per-client requests/minute for `GET /api/odds/weekly` (`0` disables). |
+| `MATCHUP_RATE_LIMIT_PER_MINUTE` | Backend | `30` | Per-client requests/minute for `POST /api/matchup/simulate` (`0` disables). |
+| `VITE_API_BASE_URL` | Frontend (build-time) | `http://127.0.0.1:8000` | Public backend base URL with no trailing slash. |
 
-- `/api/rankings`
-- `/api/teams`
-- `/api/odds`
+## Data Pipeline
 
-## Ratings
+All pipeline scripts are run as Python modules from `backend/`:
 
-Each team gets three numbers, all in points per game relative to an average team (0 = league average, positive = better):
+```bash
+# One-time reference seeding
+python -m scripts.seed_conferences
+python -m scripts.seed_teams
 
-- **Offense** -- points the team scores above an average offense.
-- **Defense** -- points the team holds opponents below an average defense (positive = good defense).
-- **Overall** -- offense + defense. This is the number the rankings sort on; the gap between two teams' overall ratings is the expected margin of victory on a neutral field. The weekly odds and the matchup simulator use the offense and defense ratings separately.
+# Fetch latest season data (requires CFBD_API_KEY; 1 API call per script)
+python -m scripts.ingest_games --year 2026
+python -m scripts.ingest_lines --year 2026
 
-The model (`backend/app/ranking.py`) regresses points scored on the offense, the opposing defense, and game location. After pulling in this version, run `python -m scripts.compute_rankings --year <year> [--through-week N]` to fill in offense/defense for snapshots computed earlier -- until then they show as `null` / a dash. The new `power_ratings` columns are added to an existing `cfbrank.db` automatically on startup.
+# Recompute power ratings from local DB (no external API calls)
+python -m scripts.compute_rankings --year 2026 [--through-week N]
 
-## Weekly odds
+# Run Monte Carlo season & CFP bracket projections (no external API calls)
+python -m scripts.simulate_season [--year 2026] [--sims N] [--seed S]
+```
 
-`GET /api/odds/weekly` simulates every upcoming game of the week **1,000 times** (`backend/app/routers/odds.py`). It uses the same score simulator as the matchup page, each team's offense and defense ratings going into the week, and the usual home-field edge unless the game is at a neutral site. For each game the page shows, next to the market spread and moneylines:
+### Automated Refresh Schedule
 
-- **Win %** -- the share of the 1,000 simulations each team won.
-- **Home Pts / Away Pts** -- the average points each team scored (the projected score).
-- **Margin** -- the average of home score minus away score.
-- **Total** -- the average combined score.
+`.github/workflows/refresh-rankings.yml` runs every **Saturday and Sunday at 13:00 UTC** (and supports manual `workflow_dispatch` triggers). Each run makes exactly **2 CFBD API calls** (`ingest_games` + `ingest_lines`), recomputes ratings, and—if `backend/cfbrank.db` changed—pushes to `automated/refresh-rankings` and opens or updates a pull request into `main`.
 
-Each game's simulations are seeded from its game id, so the numbers don't change on refresh until a team's ratings do. A game is skipped when a team has no offense/defense rating yet (re-run `scripts.compute_rankings`). Team logos come from `teams.logo_url`; a team without one gets a blank placeholder.
+## API Reference
 
-The simulator's win probabilities are flatter than the logistic formula the page used before (a 14-point rating gap went from 90% to 77%): see section 3 of the Methodology page.
+| Method & Path | Rate Limit | Description |
+| --- | --- | --- |
+| `GET /` | None | Basic liveness message (`{"message": "CFB Rank API is running"}`). |
+| `GET /health` | None | Health status and boolean `cfbd_api_key_configured` flag (never exposes the key). |
+| `GET /api/rankings` | None | Latest power-rating snapshot (`season`, `week`, `last_updated`, ranked teams with offense/defense/overall ratings and season projections). |
+| `GET /api/teams/{team_id}` | None | Team metadata, conference details, weekly rating history, and season game results. |
+| `GET /api/odds/weekly` | 60 req/min/client | Upcoming week's games simulated 1,000 times each (deterministically seeded by `game_id`), paired with ingested market spreads and moneylines. |
+| `POST /api/matchup/simulate` | 30 req/min/client | On-demand simulation of 1–1,000 games between `team_a_id` and `team_b_id` at `neutral`, `team_a_home`, or `team_b_home`. |
 
-## Playoff projection
+## Modeling & Methodology
 
-`python -m scripts.simulate_season` replays the rest of the regular season and each conference's title game thousands of times (`backend/app/season_simulation.py`). After every simulated season it picks the 12-team College Football Playoff field (`backend/app/playoff.py`), seeds it, and plays the bracket (`backend/app/playoff_bracket.py`). The rankings table shows how often each team makes the field (**Playoff %**) and how far it gets (**CFP Bye %**, **Quarters %**, **Semis %**, **Final %** and **Champ %**).
+Full derivations and interactive figures live on the in-app **Methodology** page (`/#/methodology`).
 
-**Who is in the field** (the 2026-27 rules):
+### Power Ratings (`backend/app/ranking.py`)
 
-1. The **ACC, Big Ten, SEC and Big 12 champions** get in automatically, whatever their ranking.
-2. The **best Group of 6 champion** (American, Conference USA, Mid-American, Mountain West, Pac-12, Sun Belt) gets one more automatic spot: the neural network rates each of those champions and the highest probability wins.
-3. **Notre Dame** gets in automatically if it is a top-12 team. There is no committee ranking in the data, so "top 12" is the network's own ordering of all eligible FBS teams. This only matters when the automatic bids would otherwise crowd Notre Dame out of the at-large spots.
-4. The **remaining spots are at large** (seven, or six when Notre Dame took an automatic bid): the network rates every other FBS team (independents and Group of 6 champions that lost out on step 2 included) and the highest probabilities get in.
+Each team receives three ratings expressed in **points per game relative to an average team** (`0` = league average, positive = stronger):
 
-The network is a scikit-learn `MLPClassifier` trained on `backend/data/playoff_data.csv` (columns `playoffs`, `sos`, `wins`, `loses`; one row per past team-season) and is rebuilt in a few milliseconds each time the simulation starts. A team's `sos` is the average overall rating of every regular-season opponent it played (FCS opponents included), using the ratings as they stand after the last simulated week; `wins` and `loses` are regular-season only, so a conference title game never counts toward them.
+- **Offense:** Points scored above an average offense.
+- **Defense:** Points held below an average defense (positive = better defense).
+- **Overall:** `offense + defense`. The rankings sort by overall rating; the difference between two teams' overall ratings equals the expected neutral-field margin of victory.
 
-**The bracket:**
+The regression fits points scored against team offense, opponent defense, and game location (`DEFAULT_HOME_FIELD_ADVANTAGE`).
 
-- The field is **seeded 1-12 by overall rating** (offense + defense) after the last simulated week. That stands in for the committee's ranking, which this project doesn't have; `seed_field` in `playoff_bracket.py` is the one place to change if you get one. The network is not used for seeding, because it answers "does this team make the field?" and rates every strong team near 1.
-- The top four seeds get a **first-round bye**. Round 1 is 5v12, 6v11, 7v10 and 8v9 on the higher seed's campus (the usual home-field edge). The quarterfinals (1 vs the 8/9 winner, 4 vs 5/12, 2 vs 7/10, 3 vs 6/11), the semifinals and the final are at neutral sites, and there is **no re-seeding**.
-- Games use the same game simulator as everything else, with the ratings from after the last regular-season week; playoff results are not fed back into the ratings.
-- The bracket draws from its own random stream (derived from `--seed`), so adding it changed none of the other columns for a given seed.
-- The bracket is data (`TWELVE_TEAM_BRACKET`): a different format is another tuple of `BracketGame`s. The field size, the Group of 6 and the Notre Dame rule are constants at the top of `playoff.py`.
+### Weekly Odds & Matchup Simulator (`backend/app/simulation.py`, `routers/odds.py`, `routers/matchup.py`)
 
-Each odds column is a share of *all* simulated seasons, so a team that misses the field counts as a 0 in the bracket columns, not as missing data. With the full field the columns add up exactly: 1200% for the field, 400% for byes, 800% for the quarterfinals, 400% semifinals, 200% final and 100% champion. The new `season_projections` columns are added to an existing `cfbrank.db` automatically on startup; rerun `scripts.simulate_season` to fill them.
+Both `GET /api/odds/weekly` and `POST /api/matchup/simulate` use offense and defense ratings separately through the shared score simulator. Weekly odds run 1,000 simulations per upcoming game seeded from the game's ID so numbers remain stable across refreshes until ratings update. Games involving teams without offense/defense ratings yet are skipped until `scripts.compute_rankings` is run.
 
-## Data and scripts
+### 12-Team CFP & Season Projections (`season_simulation.py`, `playoff.py`, `playoff_bracket.py`)
 
-The backend includes ingestion and ranking scripts under `backend/scripts` for populating data sources and generating ranking snapshots. These are useful when you want to seed teams, conferences, and computed rating data for local testing.
+`scripts.simulate_season` replays remaining regular-season games and conference championships thousands of times, then selects and simulates the **2026–27 12-team CFP field**:
 
-## Notes
+1. **Power 4 Automatic Bids:** ACC, Big Ten, SEC, and Big 12 champions qualify automatically.
+2. **Group of 6 Automatic Bid:** The highest-probability champion among American, Conference USA, Mid-American, Mountain West, Pac-12, and Sun Belt qualifies automatically.
+3. **Notre Dame Rule:** Notre Dame earns an automatic bid if ranked inside the model's top 12 FBS teams.
+4. **At-Large Bids:** The remaining 7 spots (or 6 if Notre Dame triggers its automatic bid) go to the highest-probability remaining FBS teams.
 
-- The project uses SQLite by default for local development.
-- The frontend is configured to call the backend from the local Vite development server.
-- The app is designed to support an iterative sports data pipeline without requiring a production database during early development.
+Selection probabilities come from a scikit-learn `MLPClassifier` trained on `backend/data/playoff_data.csv` (`playoffs`, `sos`, `wins`, `loses`) using regular-season records and opponent average overall ratings. The 12-team field is seeded **1–12 by overall rating** (standing in for committee rankings via `seed_field` in `playoff_bracket.py`). Seeds 1–4 receive first-round byes; Round 1 (`5v12`, `6v11`, `7v10`, `8v9`) is played on the higher seed's campus; quarterfinals, semifinals, and the final are neutral-site games with no re-seeding. Because every column is a share of *all* simulated seasons, full-field probabilities sum to 1200% (Playoff), 400% (Byes), 800% (Quarters), 400% (Semis), 200% (Final), and 100% (Champ).
 
-## License
+## Testing & Quality Checks
 
-This project is currently maintained as a local application and does not include a separate licensing file in the repository yet.
+Run these checks before opening or merging a pull request (matching `.github/workflows/ci.yml`):
+
+```bash
+# Backend unit & API tests (offline; no CFBD_API_KEY needed)
+cd backend
+pytest
+pytest --cov=app --cov-report=term-missing
+
+# Frontend linting & production build
+cd frontend
+npm run lint       # oxlint (0 errors required)
+npm run build      # Vite production bundle
+```
+
+### Cross-Viewport E2E Tests (Playwright)
+
+With the backend running locally on port `8000`:
+
+```bash
+cd frontend
+npx playwright test
+# First run (no visual baselines are committed yet):
+npx playwright test --update-snapshots
+```
+
+See `docs/cross-viewport-testing.md` for the breakpoint matrix (320px through 1920px) and manual mobile checklist.
+
+## Deployment (Render)
+
+`render.yaml` defines a two-service Render Blueprint:
+
+1. **`cfbrank-api`** (Python 3.12.8 web service, `rootDir: backend`): Installs `requirements.txt` and starts Uvicorn with `--proxy-headers --forwarded-allow-ips="*"` so the per-client rate limiter reads real visitor IPs behind Render's proxy. Configure `CORS_ORIGINS` with the deployed frontend URL.
+2. **`cfbrank-web`** (Static site, `rootDir: frontend`): Builds with Node 22 (`npm ci && npm run build`) and publishes `dist/`. Configure `VITE_API_BASE_URL` with the deployed API's HTTPS URL (no trailing slash).
+
+## Contributing & Documentation
+
+- **Branching:** `main` is protected. Develop on `feature/<short-description>`, open a pull request, pass CI (`Backend tests` and `Frontend lint & build`), obtain one teammate approval, and squash-merge.
+- **Documentation:** Update `frontend/src/components/methodology/` and this README whenever rating or simulation math changes. See `AGENTS.md` for coding standards and gotchas, and `docs/` for the backlog, security review, and testing guides.
+
+## License & Attribution
+
+This repository does not currently include a standalone license file. Data is provided by [CollegeFootballData](https://collegefootballdata.com/).
