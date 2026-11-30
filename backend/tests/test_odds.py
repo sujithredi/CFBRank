@@ -2,7 +2,8 @@
 
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -207,6 +208,16 @@ def test_a_game_is_skipped_when_a_team_has_no_offense_and_defense_rating(client,
 
     games = _games(client)["games"]
     assert [(g["home_team"], g["away_team"]) for g in games] == [("Alabama", "Auburn")]
+
+
+def test_a_week_where_every_game_lacks_ratings_gets_the_uncached_placeholder_rows(client, seeded, db):
+    # The game exists and is upcoming, but nothing can be simulated, so there is nothing real to show.
+    db.query(PowerRating).delete()
+    db.commit()
+    response = client.get("/api/odds/weekly", params={"season": 2026, "week": 8})
+    assert response.status_code == 200
+    assert [g["away_team"] for g in response.json()["games"]] == ["Wisconsin", "Kentucky"]
+    assert response.headers["Cache-Control"] == "no-store"
 
 
 def test_completed_games_are_not_included(client, seeded, db):
@@ -517,3 +528,59 @@ def test_a_game_with_no_venue_on_file_still_loads(client, seeded):
     game = _games(client)["games"][0]
     assert game["venue"] is None
     assert game["neutral_site"] is False
+
+
+# ---- helpers the endpoint is built from ----------------------------------------
+# These need no database: the endpoint's rounding, margin and delta live in _build_game_odds.
+
+def _scripted_simulation(monkeypatch, home_win_prob, home_points, away_points):
+    simulated = odds.SimulatedGame(home_win_prob, home_points, away_points)
+    monkeypatch.setattr(odds, "cached_simulate_matchup", lambda *args, **kwargs: simulated)
+
+
+def _build(line=None, start_date=datetime(2026, 10, 24, 19, 0)):
+    game = SimpleNamespace(cfbd_id=3, start_date=start_date, venue="Bryant-Denny Stadium", neutral_site=0)
+    home = SimpleNamespace(school="Alabama", logo_url="http://logos/alabama.png", classification="fbs")
+    away = SimpleNamespace(school="Auburn", logo_url=None, classification="fbs")
+    rating = odds.RatingSnapshot(team_id=0, offense_rating=1.0, defense_rating=1.0)
+    return odds._build_game_odds(game, home, away, rating, rating, line, sorted_scores=None)
+
+
+def test_a_team_can_be_simulated_only_with_both_an_offense_and_a_defense_rating():
+    snapshot = odds.RatingSnapshot
+    assert odds._can_simulate(snapshot(1, 2.0, -1.0))
+    assert odds._can_simulate(snapshot(1, 0.0, 0.0))  # a rating of exactly 0 is still a rating
+    assert not odds._can_simulate(None)
+    assert not odds._can_simulate(snapshot(1, None, -1.0))
+    assert not odds._can_simulate(snapshot(1, 2.0, None))
+
+
+def test_each_number_is_rounded_from_the_unrounded_simulation_averages(monkeypatch):
+    _scripted_simulation(monkeypatch, home_win_prob=0.6234567, home_points=31.26, away_points=20.04)
+    odds_row = _build()
+    assert odds_row.model_home_win_prob == 0.6235
+    assert (odds_row.model_home_points, odds_row.model_away_points) == (31.3, 20.0)
+    assert odds_row.model_predicted_margin == 11.2  # round(31.26 - 20.04, 1), not 31.3 - 20.0
+    assert odds_row.model_total == 51.3
+
+
+def test_the_delta_is_the_model_probability_minus_the_moneyline_implied_probability(monkeypatch):
+    _scripted_simulation(monkeypatch, home_win_prob=0.6234567, home_points=31.26, away_points=20.04)
+    line = SimpleNamespace(spread=-3.5, home_moneyline=-150, away_moneyline=130)  # -150 implies 0.6
+    odds_row = _build(line)
+    assert odds_row.delta == 0.0235
+    assert (odds_row.market_spread, odds_row.market_home_moneyline, odds_row.market_away_moneyline) == (-3.5, -150, 130)
+
+
+def test_a_line_without_a_home_moneyline_has_market_numbers_but_no_delta(monkeypatch):
+    _scripted_simulation(monkeypatch, home_win_prob=0.5, home_points=28.0, away_points=28.0)
+    odds_row = _build(SimpleNamespace(spread=-3.5, home_moneyline=None, away_moneyline=None))
+    assert odds_row.market_spread == -3.5
+    assert odds_row.delta is None
+
+
+def test_a_game_with_no_start_date_on_file_is_dated_now(monkeypatch):
+    _scripted_simulation(monkeypatch, home_win_prob=0.5, home_points=28.0, away_points=28.0)
+    before = datetime.now(timezone.utc)
+    start = _build(start_date=None).start_date
+    assert before <= start <= datetime.now(timezone.utc)

@@ -44,7 +44,7 @@ from datetime import datetime, timezone
 from typing import NamedTuple
  
 from fastapi import APIRouter, Depends, Request, Response
-from sqlalchemy import func, select
+from sqlalchemy import Row, func, select
 from sqlalchemy.orm import Session, aliased
  
 from app.database import get_db
@@ -374,6 +374,91 @@ def _fallback(response: Response) -> WeeklyOddsResponse:
     return _FALLBACK_ODDS
 
 
+def _upcoming_games(db: Session, season: int, week: int, season_type: str) -> list[Row]:
+    """
+    The not-yet-played games for one season/week/season_type, soonest first, as
+    (Game, home Team, away Team) rows. Both teams come back in the same query.
+    """
+    HomeTeam = aliased(Team)
+    AwayTeam = aliased(Team)
+
+    return (
+        db.query(Game, HomeTeam, AwayTeam)
+        .join(HomeTeam, Game.home_team_id == HomeTeam.id)
+        .join(AwayTeam, Game.away_team_id == AwayTeam.id)
+        .filter(
+            Game.season == season,
+            Game.week == week,
+            Game.season_type == season_type,
+            Game.completed.is_(False),
+        )
+        .order_by(Game.start_date.asc())
+        .all()
+    )
+
+
+def _can_simulate(rating: RatingSnapshot | None) -> bool:
+    """
+    Whether a team has both an offense and a defense rating -- what the simulator needs.
+
+    False when the team has no rating history yet (e.g. week 1, or compute_rankings hasn't
+    run), or only an old snapshot from before the offense/defense split.
+    """
+    return rating is not None and rating.offense_rating is not None and rating.defense_rating is not None
+
+
+def _build_game_odds(
+    game: Game,
+    home_team: Team,
+    away_team: Team,
+    home_rating: RatingSnapshot,
+    away_rating: RatingSnapshot,
+    line: Line | None,
+    sorted_scores,
+) -> GameOdds:
+    """
+    One game's model numbers next to its market line (if it has one).
+
+    This is where the endpoint's rounding, margin and delta live, kept apart from the database
+    queries so they can be read and tested on their own. Both ratings must already have
+    passed _can_simulate.
+    """
+    simulated = cached_simulate_matchup(
+        home_rating, away_rating, bool(game.neutral_site), seed=game.cfbd_id, sorted_scores=sorted_scores
+    )
+    model_prob = simulated.home_win_prob
+    margin = simulated.home_points - simulated.away_points
+
+    market_spread = line.spread if line else None
+    market_home_ml = line.home_moneyline if line else None
+    market_away_ml = line.away_moneyline if line else None
+
+    implied_prob = _implied_home_prob(market_home_ml)
+    delta = round(model_prob - implied_prob, 4) if implied_prob is not None else None
+
+    return GameOdds(
+        game_id=game.cfbd_id,
+        start_date=game.start_date or datetime.now(timezone.utc),
+        home_team=home_team.school,
+        away_team=away_team.school,
+        home_logo_url=home_team.logo_url,
+        away_logo_url=away_team.logo_url,
+        home_classification=home_team.classification,
+        away_classification=away_team.classification,
+        venue=game.venue,
+        neutral_site=bool(game.neutral_site),
+        model_home_points=round(simulated.home_points, 1),
+        model_away_points=round(simulated.away_points, 1),
+        model_predicted_margin=round(margin, 1),
+        model_total=round(simulated.home_points + simulated.away_points, 1),
+        model_home_win_prob=round(model_prob, 4),
+        market_spread=market_spread,
+        market_home_moneyline=market_home_ml,
+        market_away_moneyline=market_away_ml,
+        delta=delta,
+    )
+
+
 @router.get("/weekly", response_model=WeeklyOddsResponse, dependencies=[Depends(_enforce_rate_limit)])
 def get_weekly_odds(
     response: Response,
@@ -390,30 +475,15 @@ def get_weekly_odds(
     if resolved is None:
         return _fallback(response)
     season, week = resolved
- 
-    HomeTeam = aliased(Team)
-    AwayTeam = aliased(Team)
- 
-    rows = (
-        db.query(Game, HomeTeam, AwayTeam)
-        .join(HomeTeam, Game.home_team_id == HomeTeam.id)
-        .join(AwayTeam, Game.away_team_id == AwayTeam.id)
-        .filter(
-            Game.season == season,
-            Game.week == week,
-            Game.season_type == season_type,
-            Game.completed.is_(False),
-        )
-        .order_by(Game.start_date.asc())
-        .all()
-    )
+
+    rows = _upcoming_games(db, season, week, season_type)
     if not rows:
         print(
             f"[odds] resolved season={season} week={week} season_type={season_type!r}, but no games "
             "matched that exact combination -- falling back to mock odds."
         )
         return _fallback(response)
- 
+
     # Everything the loop needs from the database, fetched up front (see _latest_ratings).
     team_ids = {game.home_team_id for game, _, _ in rows} | {game.away_team_id for game, _, _ in rows}
     ratings = _latest_ratings(db, team_ids, season, week - 1)
@@ -425,56 +495,14 @@ def get_weekly_odds(
     for game, home_team, away_team in rows:
         home_rating = ratings.get(game.home_team_id)
         away_rating = ratings.get(game.away_team_id)
-        if (
-            home_rating is None
-            or away_rating is None
-            or None in (home_rating.offense_rating, home_rating.defense_rating)
-            or None in (away_rating.offense_rating, away_rating.defense_rating)
-        ):
-            # No rating history yet for one of these teams (e.g. week 1, or compute_rankings hasn't
-            # run), or only an old snapshot from before the offense/defense split -- the simulator
-            # needs both, so skip rather than guess.
+        if not (_can_simulate(home_rating) and _can_simulate(away_rating)):
+            # The simulator needs both ratings for both teams, so skip rather than guess.
             skipped_no_rating += 1
             continue
-
-        simulated = cached_simulate_matchup(
-            home_rating, away_rating, bool(game.neutral_site), seed=game.cfbd_id, sorted_scores=sorted_scores
-        )
-        model_prob = simulated.home_win_prob
-        margin = simulated.home_points - simulated.away_points
- 
-        line = lines.get(game.id)
-        market_spread = line.spread if line else None
-        market_home_ml = line.home_moneyline if line else None
-        market_away_ml = line.away_moneyline if line else None
- 
-        implied_prob = _implied_home_prob(market_home_ml)
-        delta = round(model_prob - implied_prob, 4) if implied_prob is not None else None
- 
         games.append(
-            GameOdds(
-                game_id=game.cfbd_id,
-                start_date=game.start_date or datetime.now(timezone.utc),
-                home_team=home_team.school,
-                away_team=away_team.school,
-                home_logo_url=home_team.logo_url,
-                away_logo_url=away_team.logo_url,
-                home_classification=home_team.classification,
-                away_classification=away_team.classification,
-                venue=game.venue,
-                neutral_site=bool(game.neutral_site),
-                model_home_points=round(simulated.home_points, 1),
-                model_away_points=round(simulated.away_points, 1),
-                model_predicted_margin=round(margin, 1),
-                model_total=round(simulated.home_points + simulated.away_points, 1),
-                model_home_win_prob=round(model_prob, 4),
-                market_spread=market_spread,
-                market_home_moneyline=market_home_ml,
-                market_away_moneyline=market_away_ml,
-                delta=delta,
-            )
+            _build_game_odds(game, home_team, away_team, home_rating, away_rating, lines.get(game.id), sorted_scores)
         )
- 
+
     if not games:
         print(
             f"[odds] found {len(rows)} upcoming game(s) for season={season} week={week}, but all "
@@ -483,5 +511,5 @@ def get_weekly_odds(
             f"--through-week {week - 1}` (from backend/) so ratings exist going into this week."
         )
         return _fallback(response)
- 
+
     return WeeklyOddsResponse(season=season, week=week, num_simulations=NUM_SIMULATIONS, games=games)
